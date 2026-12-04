@@ -59,7 +59,7 @@
 // of either is read over the network.
 //
 // The dossier's text is a "## Game" block (the source, vendored and asset counts and the totals) and then the
-// sources: index.html first, then the source JS files in importOrder's order (the page's classic scripts and module
+// sources: index.html first, then the source scripts in importOrder's order (the page's classic scripts and module
 // scripts in document order, each module followed by its static imports depth first), then every other source file
 // by path. A source file is one under game/ with extension .html, .js, .mjs, .css, .glsl, .vert, .frag, .wgsl or
 // .json, not under a directory named vendor and not named *.min.js, *.min.mjs or *.min.css; every other file (a
