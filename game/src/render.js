@@ -581,4 +581,4 @@ export function drawStationMenu(ctx, state, buttons) {
   });
 
   text(ctx, 'Click a service, or press E / Esc to undock and fly on.', VIEW_W / 2, y + h - 24, 12, '#9db8dd', 'center');
-      }
+}
