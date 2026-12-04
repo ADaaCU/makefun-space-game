@@ -570,3 +570,389 @@ export function importMapOf(facts: HtmlFacts): ImportMapRead {
       const inner: Record<string, string | null> = {};
       for (const [key, value] of Object.entries(entries)) {
         if (value !== null && typeof value !== 'string') return { map: null, error: `index.html's import map scope ${JSON.stringify(scope)} maps ${JSON.stringify(key)} to no string` };
+        setOwn(inner, key, value);
+      }
+      setOwn(scopes, scope, inner);
+    }
+  }
+  return { map: { imports, scopes }, error: null };
+}
+
+/** A URI scheme's leading `name:`. */
+const URI_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+
+/** Whether a reference is relative: not empty, no scheme, no leading // and no leading /. */
+export function isRelativeRef(ref: string): boolean {
+  return ref.length > 0 && !URI_SCHEME.test(ref) && !ref.startsWith('//') && !ref.startsWith('/');
+}
+
+/**
+ * Whether a module specifier is relative in JavaScript's sense: it starts with ./ or ../ (or is . or ..). A
+ * specifier like `phaser` or `main.js` is bare: a browser resolves it through the import map or fails, it never
+ * loads a file beside the importer. isRelativeRef answers for a URL reference (an attribute or an import-map value),
+ * where `main.js` is relative to the page.
+ */
+export function isRelativeSpecifier(specifier: string): boolean {
+  return specifier === '.' || specifier === '..' || specifier.startsWith('./') || specifier.startsWith('../');
+}
+
+/**
+ * The path under game/ that the relative reference `ref` names, resolved against the importing file's path
+ * (`from`, POSIX and relative to game/, like `src/main.js`; index.html is `index.html`). A query or fragment is
+ * dropped. Null when `ref` is not relative, names nothing, or climbs out of game/.
+ */
+export function resolveGamePath(ref: string, from: string): string | null {
+  if (!isRelativeRef(ref)) return null;
+  const cut = ref.search(/[?#]/);
+  const raw = cut < 0 ? ref : ref.slice(0, cut);
+  if (raw === '') return null;
+  const parts = from.split('/').slice(0, -1);
+  for (const seg of raw.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') {
+      if (parts.length === 0) return null;
+      parts.pop();
+      continue;
+    }
+    parts.push(seg);
+  }
+  if (parts.length === 0) return null;
+  return parts.join('/');
+}
+
+/** What an import map says about a specifier: found false when it maps nothing, or value null when a null entry blocks it. */
+export interface ImportMapMatch {
+  found: boolean;
+  value: string | null;
+}
+
+/** The entry for a specifier in one map: an exact own key, else the longest own key ending in / that prefixes it. */
+function entryOf(entries: Record<string, string | null>, specifier: string): ImportMapMatch {
+  if (Object.hasOwn(entries, specifier)) return { found: true, value: entries[specifier]! };
+  let best: string | null = null;
+  for (const key of Object.keys(entries)) {
+    if (key.endsWith('/') && specifier.startsWith(key) && (best === null || key.length > best.length)) best = key;
+  }
+  if (best === null) return { found: false, value: null };
+  const base = entries[best]!;
+  if (base === null) return { found: true, value: null };
+  return { found: true, value: `${base}${specifier.slice(best.length)}` };
+}
+
+/**
+ * The game path a scope key's URL prefix names, or null when it cannot name one: a reference resolved against
+ * index.html, with '.' and './' being game/ itself. An absolute scope names a site path, not a file of the game.
+ */
+function scopePath(scope: string): string | null {
+  const cut = scope.search(/[?#]/);
+  const raw = cut < 0 ? scope : scope.slice(0, cut);
+  if (raw === '.' || raw === './') return '';
+  return resolveGamePath(scope, INDEX_HTML);
+}
+
+/**
+ * What the page's import map says for `specifier` imported from `from` (a path under game/, index.html for an inline
+ * script): a matching scope's map first, its longest URL prefix winning, then the top-level imports.
+ */
+export function importMapMatch(map: ImportMap | null, specifier: string, from: string = INDEX_HTML): ImportMapMatch {
+  if (map === null) return { found: false, value: null };
+  let best: { prefix: string; entries: Record<string, string | null> } | null = null;
+  for (const [scope, entries] of Object.entries(map.scopes)) {
+    const prefix = scopePath(scope);
+    if (prefix === null || !from.startsWith(prefix)) continue;
+    if (best === null || prefix.length > best.prefix.length) best = { prefix, entries };
+  }
+  if (best !== null) {
+    const scoped = entryOf(best.entries, specifier);
+    if (scoped.found) return scoped;
+  }
+  return entryOf(map.imports, specifier);
+}
+
+/**
+ * The value an import map gives a bare specifier imported from `from`: a matching scope's entry or the top-level
+ * one, an exact key first then the longest key ending in / that prefixes it; null when none maps it or a null entry
+ * blocks it.
+ */
+export function mappedSpecifier(map: ImportMap | null, specifier: string, from: string = INDEX_HTML): string | null {
+  const match = importMapMatch(map, specifier, from);
+  return match.found ? match.value : null;
+}
+
+/** The path a specifier names from `from`: relative to the importer, or through the import map; null when neither gives a path under game/. */
+function resolveSpecifier(specifier: string, from: string, map: ImportMap | null): string | null {
+  if (isRelativeSpecifier(specifier)) return resolveGamePath(specifier, from);
+  const match = importMapMatch(map, specifier, from);
+  if (!match.found || match.value === null || !isRelativeRef(match.value)) return null;
+  return resolveGamePath(match.value, INDEX_HTML);
+}
+
+// ---------------------------------------------------------------- static imports
+
+/** What a lexical scan of a module's text is doing, character by character. */
+const IDENT_START = /[A-Za-z_$]/;
+const IDENT = /[A-Za-z0-9_$]/;
+
+/**
+ * A module's static import and export-from specifiers, in source order, by a lexical scan: comments, strings,
+ * template literals and regular-expression literals are skipped, so the words inside them are never read as
+ * imports. This is not a parser; it recognizes `import 'x'`, `import ... from 'x'`, `export ... from 'x'` and
+ * `export * from 'x'`, and leaves anything else alone.
+ */
+export function sourceImports(source: string): string[] {
+  const out: string[] = [];
+  const n = source.length;
+  let i = 0;
+  /** The last significant (non-space, non-comment) character, for the regex-versus-division guess. */
+  const regexPosition = (prev: string): boolean => prev === '' || '([{,;:=!&|?+-*%^~<>'.includes(prev);
+  let prev = '';
+
+  const skipSpace = (): void => {
+    for (;;) {
+      while (i < n && /\s/.test(source[i]!)) i++;
+      if (source.startsWith('//', i)) {
+        while (i < n && source[i] !== '\n') i++;
+        continue;
+      }
+      if (source.startsWith('/*', i)) {
+        const end = source.indexOf('*/', i + 2);
+        i = end < 0 ? n : end + 2;
+        continue;
+      }
+      return;
+    }
+  };
+  const skipString = (quote: string): string | null => {
+    i++;
+    let s = '';
+    while (i < n) {
+      const ch = source[i]!;
+      if (ch === quote) {
+        i++;
+        return s;
+      }
+      if (ch === '\\') {
+        const next = source[i + 1];
+        if (next === undefined) return null;
+        s += next === 'n' ? '\n' : next === 't' ? '\t' : next === 'r' ? '\r' : next;
+        i += 2;
+        continue;
+      }
+      if (ch === '\n') return null;
+      s += ch;
+      i++;
+    }
+    return null;
+  };
+  const skipTemplate = (): void => {
+    i++;
+    while (i < n) {
+      const ch = source[i]!;
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        i++;
+        return;
+      }
+      i++;
+    }
+  };
+  const skipRegex = (): void => {
+    i++;
+    let inClass = false;
+    while (i < n) {
+      const ch = source[i]!;
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '[') inClass = true;
+      else if (ch === ']') inClass = false;
+      else if (ch === '/' && !inClass) {
+        i++;
+        return;
+      } else if (ch === '\n') return;
+      i++;
+    }
+  };
+  const readWord = (): string => {
+    const start = i;
+    while (i < n && IDENT.test(source[i]!)) i++;
+    return source.slice(start, i);
+  };
+  /** Reads a string literal at i, or null; advances past it either way. */
+  const maybeString = (): string | null => {
+    skipSpace();
+    const ch = source[i];
+    if (ch !== '"' && ch !== "'") return null;
+    return skipString(ch);
+  };
+  /** From just after `import`/`export`, reads a clause and its `from 'x'`; returns the specifier or null. */
+  const clause = (stopAt: string[]): string | null => {
+    for (;;) {
+      skipSpace();
+      if (i >= n) return null;
+      const ch = source[i]!;
+      if (stopAt.includes(ch)) return null;
+      if (ch === '"' || ch === "'") return skipString(ch);
+      if (ch === '{' || ch === '}') {
+        i++;
+        continue;
+      }
+      if (ch === ',' || ch === '*') {
+        i++;
+        continue;
+      }
+      if (IDENT_START.test(ch)) {
+        const word = readWord();
+        if (word === 'from') {
+          const spec = maybeString();
+          return spec;
+        }
+        if (word === 'as' || word === 'type') continue;
+        continue;
+      }
+      return null;
+    }
+  };
+
+  while (i < n) {
+    skipSpace();
+    if (i >= n) break;
+    const ch = source[i]!;
+    if (ch === '"' || ch === "'") {
+      skipString(ch);
+      prev = ch;
+      continue;
+    }
+    if (ch === '`') {
+      skipTemplate();
+      prev = '`';
+      continue;
+    }
+    if (ch === '/') {
+      if (regexPosition(prev)) skipRegex();
+      else i++;
+      prev = '/';
+      continue;
+    }
+    if (IDENT_START.test(ch)) {
+      const word = readWord();
+      prev = 'a';
+      if (word === 'import') {
+        skipSpace();
+        if (source[i] === '(' || source[i] === '.') continue;
+        const spec = clause(['=', ';']);
+        if (spec !== null) out.push(spec);
+        continue;
+      }
+      if (word === 'export') {
+        skipSpace();
+        if (source[i] !== '*' && source[i] !== '{') continue;
+        const spec = clause(['=', ';']);
+        if (spec !== null) out.push(spec);
+        continue;
+      }
+      continue;
+    }
+    prev = ch;
+    i++;
+  }
+  return out;
+}
+
+/** A source file of a game: its path under game/ and its bytes. */
+export interface GameSource {
+  path: string;
+  bytes: Uint8Array;
+}
+
+/** The JavaScript MIME types (the HTML standard's list, by essence) that make a <script> a classic script. */
+const CLASSIC_SCRIPT_TYPES = new Set([
+  'application/ecmascript',
+  'application/javascript',
+  'application/x-ecmascript',
+  'application/x-javascript',
+  'text/ecmascript',
+  'text/javascript',
+  'text/javascript1.0',
+  'text/javascript1.1',
+  'text/javascript1.2',
+  'text/javascript1.3',
+  'text/javascript1.4',
+  'text/javascript1.5',
+  'text/jscript',
+  'text/livescript',
+  'text/x-ecmascript',
+  'text/x-javascript',
+]);
+
+/** Whether a <script>'s type (htmlFacts lowercases and trims it) makes it a classic script: none, or a JavaScript MIME type. */
+function isClassicScript(type: string): boolean {
+  return type === '' || CLASSIC_SCRIPT_TYPES.has(type.split(';')[0]!.trim());
+}
+
+/**
+ * The source JS files of a game in the order the page loads them: index.html's scripts in document order, a classic
+ * script's src (none, or a JavaScript MIME type: <script src="game.js">) where it stands, and a module script
+ * (<script type="module">), its src or its inline text's imports, followed by a depth-first walk of static imports,
+ * each reached module's own imports in source order, the first time a path is reached. A classic script's src is
+ * resolved relative to index.html, and its text is not walked (a classic script has no static imports); a module's
+ * specifiers are resolved relative to the importer or through the page's import map (the importing module's
+ * matching scope's entry or the top-level one; a value resolves against index.html). A reference that resolves to
+ * no source JS file is skipped, a script of another type (a shader's text, JSON data) is passed over, and a file
+ * reached once is never listed or walked twice. `sources` is every source file of game/ (index.html included, which
+ * is never in the result).
+ */
+export function importOrder(sources: readonly GameSource[], facts: HtmlFacts): string[] {
+  const byPath = new Map(sources.map((s) => [s.path, s]));
+  const map = importMapOf(facts).map;
+  const textOf = (path: string): string => {
+    const file = byPath.get(path);
+    return file === undefined ? '' : text(file.bytes);
+  };
+  const order: string[] = [];
+  const seen = new Set<string>();
+  const visit = (path: string, walk = true): void => {
+    if (seen.has(path) || !MODULE_NAME.test(path) || !byPath.has(path)) return;
+    seen.add(path);
+    order.push(path);
+    if (!walk) return;
+    for (const specifier of sourceImports(textOf(path))) {
+      const target = resolveSpecifier(specifier, path, map);
+      if (target !== null) visit(target);
+    }
+  };
+  for (const script of facts.scripts) {
+    if (script.type !== 'module') {
+      // A classic script loads its src where it stands and imports nothing statically; an import map does not apply.
+      if (isClassicScript(script.type) && script.src !== null && isRelativeRef(script.src)) {
+        const target = resolveGamePath(script.src, INDEX_HTML);
+        if (target !== null) visit(target, false);
+      }
+      continue;
+    }
+    if (script.src !== null) {
+      // A script's src is a URL reference, not a module specifier: `main.js` is relative to the page.
+      const target = isRelativeRef(script.src) ? resolveGamePath(script.src, INDEX_HTML) : resolveSpecifier(script.src, INDEX_HTML, map);
+      if (target !== null) visit(target);
+    } else {
+      for (const specifier of sourceImports(script.text)) {
+        const target = resolveSpecifier(specifier, INDEX_HTML, map);
+        if (target !== null) visit(target);
+      }
+    }
+  }
+  return order;
+}
+
+// ---------------------------------------------------------------- canonical JSON
+
+/**
+ * JSON with every object's keys in code-unit order and no whitespace: one spelling per value. Takes
+ * null, booleans, finite numbers, strings, arrays and plain objects; throws TypeError on anything else
+ * (undefined, a function, a bigint, NaN, Infinity, a class instance).
+ */
+export function canonicalJson(value: unknown): string {
