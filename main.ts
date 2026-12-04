@@ -45,6 +45,6 @@ try {
     console.error(`main.ts: no dossier.json written: ${err.message}`);
     process.exitCode = 1;
   } else {
-    throw err;  
+    throw err;
   }
 }
