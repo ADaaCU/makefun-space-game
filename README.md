@@ -1,5 +1,8 @@
 # Starlight Salvage
 
+[![rank](https://make.fun/badge/best-space-exploration-game-20261204-1200/ADaaCU/makefun-space-game/rank.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200)
+[![reward](https://make.fun/badge/best-space-exploration-game-20261204-1200/ADaaCU/makefun-space-game/reward.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200)
+
 A complete, original space exploration game that plays offline in a desktop
 browser from its own static files. No library, no build step, no network
 request: just open `game/index.html` (or `node serve.ts` and visit
