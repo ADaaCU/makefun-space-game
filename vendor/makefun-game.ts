@@ -233,3 +233,340 @@ function gameCapsOf(caps: GameCaps, who: string): Record<keyof GameCaps, number>
  * What a path under game/ is to the dossier: a source it shows, or a vendored file or an asset it only counts.
  * A generated name (*.min.js, *.min.mjs, *.min.css) and any path under a directory named vendor are vendored, a
  * source extension outside them is source, and everything else is an asset.
+ */
+export function classifyGamePath(path: string): GameFileClass {
+  const segs = path.split('/');
+  const base = segs[segs.length - 1] ?? '';
+  const dirs = segs.slice(0, -1);
+  if (dirs.includes('vendor') || GENERATED_NAME.test(base)) return 'vendored';
+  return SOURCE_NAME.test(base) ? 'source' : 'asset';
+}
+
+/** Whether a path under game/ is a source file (classifyGamePath returns 'source'). */
+export function isSourcePath(path: string): boolean {
+  return classifyGamePath(path) === 'source';
+}
+
+/**
+ * Every file and directory under game/, by path, with each file's bytes and class and the totals. Symbolic links
+ * and other special files are refused, as are more than caps.game_max_files entries, more than caps.game_max_bytes
+ * bytes in the files, and a path longer than caps.game_path_max_bytes. Nothing is read but the directory listing.
+ * Throws DossierError.
+ */
+export function readGameTree(gameDir: string, caps: GameCaps = {}): GameTree {
+  const c = gameCapsOf(caps, 'readGameTree');
+  let root;
+  try {
+    root = lstatSync(gameDir);
+  } catch {
+    throw new DossierError('game/: no such directory: a game is a directory of static files, its index.html at its root');
+  }
+  if (!root.isDirectory()) throw new DossierError('game/: not a directory (a game is a directory of static files)');
+  const files: GameFile[] = [];
+  const directories: string[] = [];
+  const stack: string[] = [''];
+  let count = 0;
+  let totalBytes = 0;
+  while (stack.length > 0) {
+    const rel = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(rel === '' ? gameDir : join(gameDir, rel), { withFileTypes: true });
+    } catch (err) {
+      throw new DossierError(`game/${rel === '' ? '' : `${rel}/`}: cannot be read (${(err as Error).message})`);
+    }
+    for (const e of entries) {
+      const path = rel === '' ? e.name : `${rel}/${e.name}`;
+      const pathBytes = byteLength(path);
+      if (pathBytes > c.game_path_max_bytes) {
+        throw new DossierError(`game/${path}: a path of ${pathBytes} bytes, over the ${c.game_path_max_bytes} allowed (game_path_max_bytes)`, 'game_path_max_bytes');
+      }
+      const shown = `game/${path}`;
+      let st;
+      try {
+        st = lstatSync(join(gameDir, path));
+      } catch {
+        throw new DossierError(`${shown}: cannot be read`);
+      }
+      count++;
+      if (count > c.game_max_files) {
+        throw new DossierError(`game/: holds more than the ${c.game_max_files} files and directories allowed (game_max_files)`, 'game_max_files');
+      }
+      if (st.isDirectory()) {
+        directories.push(path);
+        stack.push(path);
+      } else if (st.isFile()) {
+        totalBytes += st.size;
+        if (totalBytes > c.game_max_bytes) {
+          throw new DossierError(`game/: its files come to more than the ${c.game_max_bytes} bytes allowed (game_max_bytes)`, 'game_max_bytes');
+        }
+        files.push({ path, bytes: st.size, cls: classifyGamePath(path) });
+      } else {
+        throw new DossierError(`${shown}: a symbolic link or special file (game/ holds plain files and directories only)`);
+      }
+    }
+  }
+  files.sort((a, b) => byCodeUnit(a.path, b.path));
+  directories.sort(byCodeUnit);
+  return { files, directories, count, totalBytes };
+}
+
+/** game/index.html's bytes from the tree, or why there is none: refused when missing, a directory, a link or over the cap. */
+function readIndexHtml(gameDir: string, tree: GameTree): Uint8Array {
+  const file = tree.files.find((f) => f.path === INDEX_HTML);
+  if (file === undefined) {
+    if (tree.directories.includes(INDEX_HTML)) throw new DossierError('buildDossier: game/index.html: a directory, not the page');
+    throw new DossierError('buildDossier: game/index.html: no such file: a game is a directory of static files, its index.html at its root');
+  }
+  if (file.bytes > INDEX_HTML_MAX_BYTES) throw new DossierError(`buildDossier: game/index.html: ${file.bytes} bytes, over the ${INDEX_HTML_MAX_BYTES} a page may be`);
+  try {
+    return new Uint8Array(readFileSync(join(gameDir, INDEX_HTML)));
+  } catch (err) {
+    throw new DossierError(`buildDossier: game/index.html: cannot be read (${(err as Error).message})`);
+  }
+}
+
+// ---------------------------------------------------------------- the page
+
+/** One <script> of a page. */
+export interface HtmlScript {
+  /** Its src attribute, or null when the script is inline. */
+  src: string | null;
+  /** Its type attribute, lowercased and trimmed ('' when absent). */
+  type: string;
+  /** An inline script's text ('' for one with src or no body). */
+  text: string;
+}
+
+/** One <link> of a page. */
+export interface HtmlLink {
+  href: string;
+  /** Its rel attribute, lowercased and trimmed. */
+  rel: string;
+}
+
+/** One element of a page that loads a file through its src attribute: <img>, <source>, <video>, <audio> or <iframe>. */
+export interface HtmlResource {
+  /** Its tag name, lowercased. */
+  tag: string;
+  /** Its src attribute. */
+  src: string;
+}
+
+/** The tags whose src is a resource the page loads. */
+const RESOURCE_TAGS = ['img', 'source', 'video', 'audio', 'iframe'] as const;
+
+/** One <script type="importmap"> block. */
+export interface HtmlImportMap {
+  /** Its JSON, when it parsed. */
+  value: unknown;
+  /** Why its text is not JSON, or null. */
+  error: string | null;
+}
+
+/** What a page's markup says about the files it loads. */
+export interface HtmlFacts {
+  /** Every <script>, in document order. */
+  scripts: HtmlScript[];
+  /** Every <link> with an href, in document order. */
+  links: HtmlLink[];
+  /** Every <img>, <source>, <video>, <audio> and <iframe> with a src, in document order. */
+  resources: HtmlResource[];
+  /** Every <script type="importmap">, in document order. */
+  importMaps: HtmlImportMap[];
+}
+
+/** The index of `>` ending a tag whose body starts at `from`, honoring quoted attribute values; -1 when there is none. */
+function tagEnd(html: string, from: number): number {
+  let quote = '';
+  for (let i = from; i < html.length; i++) {
+    const ch = html[i]!;
+    if (quote !== '') {
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '>') return i;
+  }
+  return -1;
+}
+
+/** A tag body's attributes, names lowercased, values unquoted; a present attribute with no value is ''. */
+function attributesOf(body: string): Map<string, string> {
+  const out = new Map<string, string>();
+  let i = 0;
+  while (i < body.length) {
+    while (i < body.length && /[\s/]/.test(body[i]!)) i++;
+    if (i >= body.length) break;
+    const start = i;
+    while (i < body.length && !/[\s=/>]/.test(body[i]!)) i++;
+    const name = body.slice(start, i).toLowerCase();
+    while (i < body.length && /\s/.test(body[i]!)) i++;
+    let value = '';
+    if (body[i] === '=') {
+      i++;
+      while (i < body.length && /\s/.test(body[i]!)) i++;
+      const quote = body[i];
+      if (quote === '"' || quote === "'") {
+        const end = body.indexOf(quote, i + 1);
+        value = body.slice(i + 1, end < 0 ? body.length : end);
+        i = end < 0 ? body.length : end + 1;
+      } else {
+        // An unquoted value runs to whitespace or the tag's >; a / inside it is part of the value.
+        const s = i;
+        while (i < body.length && !/[\s>]/.test(body[i]!)) i++;
+        value = body.slice(s, i);
+      }
+    }
+    if (name !== '') out.set(name, value);
+  }
+  return out;
+}
+
+/** The index of `</name` at or after `from`, ASCII case-insensitively; -1 when there is none. */
+function closeIndexOf(html: string, from: number, name: string): number {
+  const needle = `</${name}`;
+  for (let i = from; i + needle.length <= html.length; i++) {
+    if (html[i] !== '<') continue;
+    let hit = true;
+    for (let j = 1; j < needle.length; j++) {
+      const a = html[i + j]!.toLowerCase();
+      if (a !== needle[j]) {
+        hit = false;
+        break;
+      }
+    }
+    if (hit) return i;
+  }
+  return -1;
+}
+
+/**
+ * Every <script>, <link href>, <img src>, <source src>, <video src>, <audio src>, <iframe src> and
+ * <script type="importmap"> of a page, in document order. Comments and the document type are skipped. This is a tag
+ * scan, not an HTML parser: it reads the attributes these tags carry and nothing else.
+ */
+export function htmlFacts(html: string): HtmlFacts {
+  const scripts: HtmlScript[] = [];
+  const links: HtmlLink[] = [];
+  const resources: HtmlResource[] = [];
+  const importMaps: HtmlImportMap[] = [];
+  let i = 0;
+  while (i < html.length) {
+    const at = html.indexOf('<', i);
+    if (at < 0) break;
+    if (html.startsWith('<!--', at)) {
+      const end = html.indexOf('-->', at + 4);
+      i = end < 0 ? html.length : end + 3;
+      continue;
+    }
+    if (html.startsWith('<!', at)) {
+      const end = html.indexOf('>', at + 2);
+      i = end < 0 ? html.length : end + 1;
+      continue;
+    }
+    const rest = html.slice(at + 1, at + 8).toLowerCase();
+    if (rest.startsWith('script') && !/[A-Za-z0-9]/.test(html[at + 7] ?? '')) {
+      const end = tagEnd(html, at + 7);
+      if (end < 0) break;
+      const attrs = attributesOf(html.slice(at + 7, end));
+      const type = (attrs.get('type') ?? '').trim().toLowerCase();
+      const src = attrs.get('src') ?? null;
+      let body = '';
+      if (src === null) {
+        const close = closeIndexOf(html, end + 1, 'script');
+        body = html.slice(end + 1, close < 0 ? html.length : close);
+        i = close < 0 ? html.length : close + 8;
+      } else {
+        const close = closeIndexOf(html, end + 1, 'script');
+        i = close < 0 ? html.length : close + 8;
+      }
+      if (type === 'importmap') {
+        let value: unknown = null;
+        let error: string | null = null;
+        try {
+          value = JSON.parse(body);
+        } catch (err) {
+          error = (err as Error).message;
+        }
+        importMaps.push({ value, error });
+      } else {
+        scripts.push({ src, type, text: src === null ? body : '' });
+      }
+      continue;
+    }
+    if (rest.startsWith('link') && !/[A-Za-z0-9]/.test(html[at + 5] ?? '')) {
+      const end = tagEnd(html, at + 5);
+      if (end < 0) break;
+      const attrs = attributesOf(html.slice(at + 5, end));
+      const href = attrs.get('href');
+      if (href !== undefined) links.push({ href, rel: (attrs.get('rel') ?? '').trim().toLowerCase() });
+      i = end + 1;
+      continue;
+    }
+    const tag = RESOURCE_TAGS.find((name) => rest.startsWith(name) && !/[A-Za-z0-9]/.test(html[at + 1 + name.length] ?? ''));
+    if (tag !== undefined) {
+      const end = tagEnd(html, at + 1 + tag.length);
+      if (end < 0) break;
+      const attrs = attributesOf(html.slice(at + 1 + tag.length, end));
+      const src = attrs.get('src');
+      if (src !== undefined) resources.push({ tag, src });
+      i = end + 1;
+      continue;
+    }
+    const end = tagEnd(html, at + 1);
+    i = end < 0 ? html.length : end + 1;
+  }
+  return { scripts, links, resources, importMaps };
+}
+
+/** A page's import map: its imports and scopes, each a specifier to a reference; a null value blocks its specifier. */
+export interface ImportMap {
+  imports: Record<string, string | null>;
+  scopes: Record<string, Record<string, string | null>>;
+}
+
+/**
+ * A page's one import map, or none: `map` and `error` both null when the page holds no import map (it is optional),
+ * `map` null and `error` saying why when the page holds one that cannot be used.
+ */
+export interface ImportMapRead {
+  map: ImportMap | null;
+  error: string | null;
+}
+
+/** Whether `value` is a plain object. */
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** An own enumerable property set whatever its key: a "__proto__" key stays a key, never the prototype. */
+function setOwn<T>(o: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(o, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+/**
+ * The page's import map, parsed: none (map and error null) when the page holds no <script type="importmap">, else
+ * its one map, or why it cannot be used (a second map, text that is not JSON, or a shape an import map does not have).
+ * "imports" and "scopes" are each optional; a null value is kept: it blocks its specifier.
+ */
+export function importMapOf(facts: HtmlFacts): ImportMapRead {
+  if (facts.importMaps.length === 0) return { map: null, error: null };
+  if (facts.importMaps.length > 1) return { map: null, error: `index.html holds ${facts.importMaps.length} import maps: a page holds one at most` };
+  const only = facts.importMaps[0]!;
+  if (only.error !== null) return { map: null, error: `index.html's import map is not JSON (${only.error})` };
+  if (!isObject(only.value)) return { map: null, error: 'index.html\'s import map is not a JSON object' };
+  const importsRaw = only.value.imports ?? {};
+  if (!isObject(importsRaw)) return { map: null, error: 'index.html\'s import map holds an "imports" that is not an object' };
+  const imports: Record<string, string | null> = {};
+  for (const [key, value] of Object.entries(importsRaw)) {
+    if (value !== null && typeof value !== 'string') return { map: null, error: `index.html's import map maps ${JSON.stringify(key)} to no string` };
+    setOwn(imports, key, value);
+  }
+  const scopes: Record<string, Record<string, string | null>> = {};
+  const scopesRaw = only.value.scopes;
+  if (scopesRaw !== undefined) {
+    if (!isObject(scopesRaw)) return { map: null, error: 'index.html\'s import map holds a "scopes" that is not an object' };
+    for (const [scope, entries] of Object.entries(scopesRaw)) {
+      if (!isObject(entries)) return { map: null, error: `index.html's import map scope ${JSON.stringify(scope)} is not an object` };
+      const inner: Record<string, string | null> = {};
+      for (const [key, value] of Object.entries(entries)) {
+        if (value !== null && typeof value !== 'string') return { map: null, error: `index.html's import map scope ${JSON.stringify(scope)} maps ${JSON.stringify(key)} to no string` };
