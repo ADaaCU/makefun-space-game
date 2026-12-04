@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Starlight Salvage — a space exploration game</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #050914;
+    height: 100%;
+    overflow: hidden;
+    font-family: "Segoe UI", system-ui, sans-serif;
+  }
+  #wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    height: 100%;
+  }
+  canvas {
+    display: block;
+    width: min(1280px, 100vw);
+    height: auto;
+    aspect-ratio: 16 / 9;
+    background: #050914;
+    cursor: crosshair;
+    box-shadow: 0 0 60px rgba(80, 140, 255, 0.25);
+  }
+  #help {
+    color: #8fa8cc;
+    font-size: 13px;
+    margin-top: 10px;
+    text-align: center;
+    line-height: 1.5;
+  }
+  #help b { color: #dfe9f5; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="1280" height="720"></canvas>
+  <div id="help">
+    <b>WASD / arrows</b> fly &nbsp;·&nbsp; <b>SPACE</b> scan planets &nbsp;·&nbsp; <b>E</b> dock at stations &nbsp;·&nbsp; <b>M</b> mute &nbsp;·&nbsp; <b>P</b> pause<br>
+    Chart all 5 planets, recover the 6 lost relics, and bring it all home to Haven Station.
+  </div>
+</div>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
